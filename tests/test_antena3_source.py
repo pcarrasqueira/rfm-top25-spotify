@@ -106,6 +106,16 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_BODY", log)
         self.assertNotIn("PRIVATE_COOKIE", log)
 
+    def test_invalid_page_classification_never_echoes_remote_content(self):
+        for html, label in (("<title>Just a moment...</title>", "verificacao"),
+                            ("<p>Not available in your country. PRIVATE_BODY</p>", "restricao geografica"),
+                            ("<html><script>PRIVATE_BODY</script></html>", "scripts=1")):
+            with self.subTest(label=label):
+                code, log, _, _ = self.run_case(response(html))
+                self.assertEqual(code, 1)
+                self.assertIn(label, log)
+                self.assertNotIn("PRIVATE_BODY", log)
+
     def test_malformed_epg_payloads_fail_instead_of_polluting_the_playlist(self):
         for doc in ("{", {}, {"result": []}, {"result": {"am": []}}, {"result": {"am": [None]}},
                     {"result": {"am": [{"name": "test", "sub_program": {}}]}}):

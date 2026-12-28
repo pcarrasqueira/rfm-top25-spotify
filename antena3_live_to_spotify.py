@@ -79,11 +79,32 @@ def source_response(label, url, *, timeout, user_agent):
 def html_kind(soup):
     """Classificar erros HTML conhecidos sem reproduzir conteúdo do servidor."""
     title = normalize(soup.title.get_text(" ", strip=True)) if soup.title else ""
-    if "just a moment" in title or soup.select_one("#challenge-form"):
-        return "pagina de verificacao"
-    if any(hint in title for hint in ("access denied", "acesso negado", "forbidden")):
+    visible = normalize(soup.get_text(" ", strip=True))
+    markup = str(soup).casefold()
+    if any(hint in visible for hint in ("not available in your country", "not available in your region",
+                                        "nao disponivel no seu pais", "restricoes geograficas")):
+        return "pagina de restricao geografica"
+    if any(hint in visible for hint in ("access denied", "acesso negado", "forbidden",
+                                        "access to this page has been denied", "requested url was rejected",
+                                        "you have been blocked", "request blocked", "acesso bloqueado")):
         return "pagina de acesso negado"
-    return "HTML inesperado"
+    if ("just a moment" in title or soup.select_one("#challenge-form")
+            or any(hint in visible for hint in ("checking your browser", "verify you are human",
+                                                "enable javascript", "ative o javascript", "bot verification",
+                                                "verifying your browser", "making sure you're not a bot"))
+            or any(hint in markup for hint in ("challenge-platform", "captcha-delivery.com",
+                                               "_incapsula_resource", "awswaf", "/sgcaptcha/"))):
+        return "pagina de verificacao do navegador"
+    if "document.cookie" in markup and any(hint in markup for hint in ("location.reload", "location.href")):
+        return "pagina intermedia com verificacao de cookie no navegador"
+    if any(hint in visible for hint in ("temporarily unavailable", "temporariamente indisponivel",
+                                        "service unavailable", "under maintenance", "em manutencao")):
+        return "pagina de indisponibilidade"
+    scripts = len(soup.find_all("script"))
+    forms = len(soup.find_all("form"))
+    # Só estrutura e contagens, nunca o título, texto, scripts ou nomes dos cookies.
+    return (f"HTML inesperado: titulo={bool(title)}, texto_visivel={len(visible)}, "
+            f"scripts={scripts}, formularios={forms}")
 
 
 def get_epg_program_names(lisbon_date: datetime.date) -> set[str]:
