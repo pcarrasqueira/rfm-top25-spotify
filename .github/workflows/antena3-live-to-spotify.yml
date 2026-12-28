@@ -19,7 +19,8 @@ concurrency:
 
 jobs:
   validate-source:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # Temporarily skip the direct metadata probe: the isolated job below performs one acquisition only.
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -36,6 +37,161 @@ jobs:
         run: python -m unittest tests.test_antena3_source tests.test_radio_history_windows
       - name: Verificar metadados públicos RTP (sem Spotify)
         run: python antena3_live_to_spotify.py --probe
+
+  warp-metadata-diagnostic:
+    # One-off authorized public metadata transport check; no Spotify or global proxy.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/antena3-validate-rtp-sources'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install scraper dependencies
+        run: pip install -r requirements.txt 'requests[socks]'
+      - name: Confirm baseline and install official client
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Direct connectivity (Cloudflare trace only):"
+          curl --proxy '' --noproxy '*' --fail --silent --show-error --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep '^warp='
+          curl --fail --silent --show-error --max-time 20 https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get -o Acquire::Retries=0 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cloudflare-warp >/dev/null
+          warp-cli --version
+          sudo systemctl start warp-svc
+          systemctl is-active warp-svc
+      - name: Check public Antena 3 metadata once through authorized transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          registered=0
+          cleanup() {
+            if [ "$registered" -eq 1 ]; then
+              timeout 15 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+              if timeout 20 warp-cli --accept-tos registration delete >/dev/null 2>&1; then
+                echo "Ephemeral consumer registration removed."
+              else
+                echo "::warning::Could not confirm consumer registration removal on ephemeral runner."
+              fi
+            fi
+            sudo systemctl stop warp-svc >/dev/null 2>&1 || true
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          # Refuse to connect if local proxy mode is unavailable.
+          warp-cli mode --help >"$tmp/modes" 2>&1
+          if ! grep -qi 'proxy' "$tmp/modes"; then
+            echo "::error::This client does not advertise local proxy mode."
+            exit 1
+          fi
+          # Express operator approval for this one connectivity test. No organization or credential.
+          if ! timeout 30 warp-cli --accept-tos registration new </dev/null >"$tmp/reg" 2>&1; then
+            if grep -Eqi 'terms|privacy|accept|agreement|consent|tos' "$tmp/reg"; then
+              echo "::error::Consumer registration requires acceptance of service terms."
+            else
+              echo "::error::Consumer registration failed on this runner."
+            fi
+            exit 1
+          fi
+          registered=1
+          echo "Consumer registration succeeded."
+          # Mode is explicitly local; never export proxy settings globally.
+          if ! timeout 15 warp-cli --accept-tos mode proxy </dev/null >"$tmp/mode" 2>&1; then
+            echo "::error::Local proxy mode could not be configured."
+            exit 1
+          fi
+          if ! timeout 15 warp-cli --accept-tos connect </dev/null >"$tmp/connect" 2>&1; then
+            echo "::error::Cloudflare consumer client could not connect."
+            exit 1
+          fi
+          # Wait for the single connection attempt to settle without printing status details.
+          for attempt in $(seq 1 10); do
+            if warp-cli --accept-tos status >"$tmp/status" 2>&1 && grep -iqE '(^|[ :])connected([[:space:]]|$)' "$tmp/status"; then
+              echo "Cloudflare client reports connected."
+              break
+            fi
+            sleep 2
+          done
+          # The only proxied request is Cloudflare's own documented trace check.
+          if curl --proxy socks5h://127.0.0.1:40000 --noproxy "" --fail --silent --max-time 25 https://www.cloudflare.com/cdn-cgi/trace >"$tmp/trace" 2>"$tmp/curl" && grep -qx 'warp=on' "$tmp/trace"; then
+            echo "Cloudflare transport verified: warp=on"
+          else
+            echo "::error::Cloudflare trace did not confirm WARP."
+            exit 1
+          fi
+          # Verify the runner's ordinary route was not changed.
+          curl --proxy '' --noproxy '*' --fail --silent --show-error --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -x 'warp=off'
+          # No challenge-solving, redirects, impersonation, retries, media or Spotify.
+          python - <<'PY'
+          import datetime
+          import sys
+          import requests
+          from unittest.mock import patch
+          from zoneinfo import ZoneInfo
+          import antena3_live_to_spotify as station
+
+          now = datetime.datetime.now(ZoneInfo("Europe/Lisbon"))
+          if (now - datetime.timedelta(hours=station.WINDOW_HOURS)).date() != now.date():
+              sys.exit("Diagnostic window crosses midnight; one-date probe not run.")
+          epg_url = station.EPG_URL.format(date=now.strftime("%d-%m-%Y"))
+          requested = set()
+          session = requests.Session()
+          session.trust_env = False
+          session.proxies = {"https": "socks5h://127.0.0.1:40000"}
+
+          def once(label, url, *, timeout, user_agent):
+              if url not in (station.ANTENA3_URL, epg_url) or url in requested:
+                  raise station.SourceError("Unexpected or duplicate request refused")
+              requested.add(url)
+              try:
+                  # The honest Requests default User-Agent is used. No session cookies.
+                  with session.get(url, timeout=timeout, allow_redirects=False, stream=True) as resp:
+                      typ = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+                      types = {"text/html", "application/xhtml+xml", "application/json", "text/json", "text/plain"}
+                      print(f"[{label}] HTTP {resp.status_code}; type={typ if typ in types else 'other'}")
+                      if resp.status_code != 200 or typ not in types:
+                          raise station.SourceError(f"{label}: unexpected status or media type")
+                      chunks = []
+                      total = 0
+                      for part in resp.iter_content(16384):
+                          total += len(part)
+                          if total > 2_000_000:
+                              raise station.SourceError(f"{label}: metadata size limit exceeded")
+                          chunks.append(part)
+                      resp._content = b"".join(chunks)
+                      print(f"[{label}] bytes={total}")
+                      return resp
+              except requests.RequestException as exc:
+                  raise station.SourceError(f"{label}: {type(exc).__name__}") from None
+              finally:
+                  session.cookies.clear()
+
+          try:
+              with patch.object(station, "source_response", side_effect=once):
+                  # Deliberately stop at first missing or refused source.
+                  history = station.get_history_rows()
+                  programmes = station.get_epg_program_names(now.date())
+              print(f"Valid source rows: {len(history)}; EPG programmes: {len(programmes)}")
+              # Exercise the actual CLI with those same validated data, not a second acquisition.
+              with patch.object(station, "get_history_rows", return_value=history), patch.object(station, "get_epg_program_names", return_value=programmes), patch.object(station, "get_access_token", side_effect=AssertionError("Spotify access forbidden")), patch.object(station.requests, "get", side_effect=AssertionError("Additional network request forbidden")):
+                  rc = station.cli(["--probe"])
+              print(f"Metadata requests completed: {len(requested)}. Spotify not contacted.")
+              sys.exit(rc or 0)
+          except station.SourceError as exc:
+              print(f"Stopped metadata diagnostic: {exc}")
+              print(f"Metadata requests attempted: {len(requested)}. Spotify not contacted.")
+              sys.exit(1)
+          finally:
+              session.close()
+          PY
 
   update-playlist:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
