@@ -11,6 +11,7 @@ Entradas sem artista sao ignoradas.
 
 O histórico usa .ja-tocou e campos .song-start, .song-title e .song-author.
 --probe valida apenas as fontes públicas, sem aceder ao Spotify.
+A3_USE_WARP=1 seleciona apenas o transporte local de metadados; nunca o Spotify.
 """
 
 import argparse
@@ -41,6 +42,8 @@ ANTENA3_URL            = "https://antena3.rtp.pt/ja-tocou/"
 EPG_URL                = "https://www.rtp.pt/EPG/json/rtp-channels-page/list-grid/radio/3/{date}"
 PLAYLIST_LIMIT         = 300
 WINDOW_HOURS           = 1
+MAX_METADATA_BYTES     = 2_000_000
+A3_LOCAL_WARP_PROXY    = "socks5h://127.0.0.1:40000"
 TIME_RE                = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d")
 
 
@@ -61,19 +64,45 @@ class SourceError(RuntimeError):
     """Metadados indisponíveis ou não reconhecidos. Nunca equivalem a zero músicas."""
 
 
-def source_response(label, url, *, timeout, user_agent):
-    try:
-        response = requests.get(url, timeout=timeout, headers={"User-Agent": user_agent})
-    except requests.RequestException as exc:
-        # Não registar URLs de redirect, corpo, headers, cookies ou exceções brutas.
-        raise SourceError(f"{label}: erro de transporte ({type(exc).__name__})") from None
-    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+def source_response(label, url, *, timeout):
+    """Only two public metadata routes; no redirects, retries, or proxy fallback."""
+    epg_prefix = EPG_URL.partition("{date}")[0]
+    if url != ANTENA3_URL and not re.fullmatch(re.escape(epg_prefix) + r"\d{2}-\d{2}-\d{4}", url):
+        raise SourceError(f"{label}: fonte de metadados nao autorizada")
+    warp = os.environ.get("A3_USE_WARP", "0")
+    if warp not in ("0", "1"):
+        raise SourceError("A3_USE_WARP deve ser 0 ou 1")
+    transport = "WARP local" if warp == "1" else "direto"
     known_types = {"text/html", "application/xhtml+xml", "application/json", "text/json", "text/plain"}
-    print(f"  [{label}] HTTP {response.status_code}; tipo={mime if mime in known_types else 'outro'}; "
-          f"bytes={len(response.content)}; redirects={len(response.history)}")
-    if response.status_code != 200:
-        raise SourceError(f"{label}: HTTP {response.status_code}")
-    return response
+    try:
+        # A fresh session with no inherited proxy, netrc credentials, cookies or global changes.
+        # Requests uses its normal User-Agent; no browser impersonation.
+        with requests.Session() as session:
+            session.trust_env = False
+            if warp == "1":
+                session.proxies["https"] = A3_LOCAL_WARP_PROXY
+            with session.get(url, timeout=timeout, allow_redirects=False, stream=True) as response:
+                mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+                print(f"  [{label}] HTTP {response.status_code}; tipo={mime if mime in known_types else 'outro'}; "
+                      f"transporte={transport}")
+                if response.status_code != 200:
+                    raise SourceError(f"{label}: HTTP {response.status_code}")
+                if mime not in known_types:
+                    raise SourceError(f"{label}: tipo de resposta inesperado")
+                chunks = []
+                size = 0
+                for chunk in response.iter_content(16384):
+                    size += len(chunk)
+                    if size > MAX_METADATA_BYTES:
+                        raise SourceError(f"{label}: limite de metadados excedido")
+                    chunks.append(chunk)
+                response._content = b"".join(chunks)
+                response._content_consumed = True
+                print(f"  [{label}] bytes={size}")
+                return response
+    except requests.RequestException as exc:
+        # Never log proxy endpoint details, headers, cookies, identifiers or raw exceptions.
+        raise SourceError(f"{label}: erro de transporte ({type(exc).__name__})") from None
 
 
 def html_kind(soup):
@@ -109,7 +138,7 @@ def html_kind(soup):
 
 def get_epg_program_names(lisbon_date: datetime.date) -> set[str]:
     date_str = lisbon_date.strftime("%d-%m-%Y")
-    resp = source_response("EPG", EPG_URL.format(date=date_str), timeout=15, user_agent="Mozilla/5.0")
+    resp = source_response("EPG", EPG_URL.format(date=date_str), timeout=15)
     try:
         data = resp.json()
     except ValueError:
@@ -143,8 +172,7 @@ def get_epg_program_names(lisbon_date: datetime.date) -> set[str]:
 
 
 def get_history_rows():
-    resp = source_response("Historico", ANTENA3_URL, timeout=20,
-                           user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+    resp = source_response("Historico", ANTENA3_URL, timeout=20)
     # Prefer the station's explicit field names to row counts, styling or token positions.
     soup = BeautifulSoup(resp.content, "lxml", from_encoding=resp.encoding)
     lists = [ul for ul in soup.select(".ja-tocou ul") if ul.select_one(".song-start")]
@@ -173,21 +201,12 @@ def fetch_tracks() -> list[dict]:
     cutoff = lisbon_now - datetime.timedelta(hours=WINDOW_HOURS)
     print(f"  Janela: {cutoff:%H:%M} - {lisbon_now:%H:%M} Lisboa")
 
-    # Observar as duas fontes mesmo que uma falhe; nunca prosseguir para o Spotify
-    # com dados parciais (uma EPG inválida deixaria entrar programas como música).
-    errors = []
-    try:
-        rows = get_history_rows()
-    except SourceError as exc:
-        errors.append(str(exc))
-    programs_by_date = {}
-    for date in sorted({cutoff.date(), lisbon_now.date()}):
-        try:
-            programs_by_date[date] = get_epg_program_names(date)
-        except SourceError as exc:
-            errors.append(str(exc))
-    if errors:
-        raise SourceError("; ".join(errors))
+    # Stop on the first failure, including browser verification, and leave Spotify untouched.
+    rows = get_history_rows()
+    programs_by_date = {
+        date: get_epg_program_names(date)
+        for date in sorted({cutoff.date(), lisbon_now.date()})
+    }
 
     tracks = []
     seen = set()

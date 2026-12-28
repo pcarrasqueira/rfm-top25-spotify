@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import datetime
 import io
 import json
+import os
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ def response(data, mime="text/html", status=200):
     obj.status_code = status
     obj.headers.update({"Content-Type": mime, "Set-Cookie": "PRIVATE_COOKIE"})
     obj._content = data.encode() if isinstance(data, str) else json.dumps(data).encode()
+    obj._content_consumed = True
     obj.encoding = "utf-8"
     return obj
 
@@ -34,14 +36,20 @@ def history(*rows):
 
 
 class SourceTests(unittest.TestCase):
-    def run_case(self, page, epg=None, *, probe=True, now=NOW):
+    def run_case(self, page, epg=None, *, probe=True, now=NOW, warp=False):
         if epg is None:
             epg = response(EPG, "application/json")
         endpoints = []
 
-        def get(url, **kwargs):
+        def get(session, url, **kwargs):
             self.assertFalse(kwargs.get("auth"))
-            self.assertFalse("Authorization" in kwargs["headers"])
+            self.assertNotIn("headers", kwargs)
+            self.assertFalse(session.trust_env)
+            self.assertEqual(session.proxies, {"https": station.A3_LOCAL_WARP_PROXY} if warp else {})
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertTrue(kwargs["stream"])
+            self.assertNotIn("Authorization", session.headers)
+            self.assertEqual(len(session.cookies), 0)
             endpoints.append(url)
             if url == station.ANTENA3_URL:
                 if isinstance(page, Exception):
@@ -56,7 +64,9 @@ class SourceTests(unittest.TestCase):
                 return now.astimezone(tz)
 
         buf = io.StringIO()
-        with (patch.object(station.requests, "get", side_effect=get),
+        with (patch.dict(os.environ, {"A3_USE_WARP": "1" if warp else "0",
+                                      "HTTPS_PROXY": "http://example.invalid:1234"}),
+              patch.object(station.requests.Session, "get", autospec=True, side_effect=get),
               patch.object(station.datetime, "datetime", Clock),
               patch.object(station, "get_access_token", side_effect=AssertionError("Spotify called")),
               patch.object(station, "write_summary") as summary,
@@ -123,13 +133,49 @@ class SourceTests(unittest.TestCase):
                 code, _, _, _ = self.run_case(response(history(row())), response(doc, "application/json"))
                 self.assertEqual(code, 1)
 
-    def test_malformed_both_sources_preserves_both_diagnostics(self):
-        page = response("<html>PRIVATE_BODY</html>", status=403)
-        epg = response("<html>PRIVATE_BODY</html>", status=429)
-        code, log, _, _ = self.run_case(page, epg, probe=False)
+    def test_refusal_stops_before_second_source_or_spotify(self):
+        for warp in (False, True):
+            with self.subTest(warp=warp):
+                page = response("<html>PRIVATE_BODY</html>", status=403)
+                epg = response("<html>PRIVATE_BODY</html>", status=429)
+                code, log, endpoints, _ = self.run_case(page, epg, probe=False, warp=warp)
+                self.assertEqual(code, 1)
+                self.assertIn("Historico: HTTP 403", log)
+                self.assertEqual(endpoints, [station.ANTENA3_URL])
+                self.assertNotIn("PRIVATE", log)
+
+    def test_challenge_stops_without_direct_fallback(self):
+        code, log, endpoints, _ = self.run_case(response("<title>Just a moment</title>"), warp=True)
         self.assertEqual(code, 1)
-        self.assertIn("Historico: HTTP 403; EPG: HTTP 429", log)
-        self.assertNotIn("PRIVATE", log)
+        self.assertEqual(endpoints, [station.ANTENA3_URL])
+        self.assertIn("verificacao", log)
+
+    def test_warp_only_metadata_and_no_global_proxy_mutation(self):
+        before = dict(os.environ)
+        code, log, endpoints, _ = self.run_case(response(history(row())), warp=True)
+        self.assertEqual(code, 0)
+        self.assertIn("transporte=WARP local", log)
+        self.assertEqual(len(endpoints), 2)
+        self.assertEqual(dict(os.environ), before)
+        # Shared Spotify client uses an ordinary request, not the station session.
+        fake = response({"ok": True}, "application/json")
+        with patch.dict(os.environ, {"A3_USE_WARP": "1"}), patch.object(requests, "request", return_value=fake) as send:
+            station.spotify("GET", "https://api.spotify.com/v1/test", "fake-token")
+        self.assertNotIn("proxies", send.call_args.kwargs)
+        self.assertNotIn(station.A3_LOCAL_WARP_PROXY, repr(send.call_args))
+
+    def test_rejects_redirect_unexpected_media_and_oversize(self):
+        for bad in (response("redirect", status=302), response("audio", "audio/aac"),
+                    response("x" * (station.MAX_METADATA_BYTES + 1))):
+            code, _, endpoints, _ = self.run_case(bad, warp=True)
+            self.assertEqual(code, 1)
+            self.assertEqual(endpoints, [station.ANTENA3_URL])
+
+    def test_only_fixed_metadata_urls_allowed(self):
+        with patch.object(requests.Session, "get") as get:
+            with self.assertRaises(station.SourceError):
+                station.source_response("Unexpected", "https://example.invalid", timeout=1)
+        get.assert_not_called()
 
     def test_transport_failure_redacts_the_exception(self):
         code, log, _, _ = self.run_case(requests.Timeout("PRIVATE_URL"))

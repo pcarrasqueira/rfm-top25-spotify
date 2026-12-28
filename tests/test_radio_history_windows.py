@@ -64,11 +64,10 @@ class HistoryWindowTests(unittest.TestCase):
         )
         html = (b'<div class="ja-tocou"><ul><li><span class="song-start">13:05</span>'
                 b'<b class="song-title">Song</b><i class="song-author">Artist</i></li></ul></div>')
-        response = Mock(status_code=200, headers={"Content-Type": "text/html"},
-                        content=html, history=[], encoding="utf-8")
+        response = Mock(content=html, encoding="utf-8")
         for instant in instants:
             with self.subTest(instant=instant):
-                with patch.object(antena3.datetime, "datetime", fixed_clock(instant)), patch.object(antena3, "get_epg_program_names", return_value=set()), patch.object(antena3.requests, "get", return_value=response), redirect_stdout(io.StringIO()):
+                with patch.object(antena3.datetime, "datetime", fixed_clock(instant)), patch.object(antena3, "get_epg_program_names", return_value=set()), patch.object(antena3, "source_response", return_value=response), redirect_stdout(io.StringIO()):
                     self.assertEqual(antena3.fetch_tracks(), [{"title": "Song", "artist": "Artist"}])
 
 
