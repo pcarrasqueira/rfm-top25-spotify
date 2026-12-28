@@ -1,18 +1,44 @@
 name: Antena 3 Live -> Spotify
 
-run-name: "Antena 3 Live -> Spotify | ${{ github.event_name == 'workflow_dispatch' && 'manual' || 'agendado' }} @ ${{ github.run_started_at }}"
+run-name: "Antena 3 Live -> Spotify | ${{ github.event_name }} @ ${{ github.run_started_at }}"
 
 on:
   schedule:
     - cron: '6 * * * *'   # hora a hora, ao minuto :06
   workflow_dispatch:
+  pull_request:
+    paths:
+      - antena3_live_to_spotify.py
+      - tests/test_antena3_source.py
+      - tests/test_radio_history_windows.py
+      - .github/workflows/antena3-live-to-spotify.yml
 
 concurrency:
-  group: spotify-api
+  group: ${{ github.event_name == 'pull_request' && format('antena3-probe-{0}', github.event.number) || 'spotify-api' }}
   cancel-in-progress: false
 
 jobs:
+  validate-source:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Testar com dados sintéticos
+        run: python -m unittest tests.test_antena3_source tests.test_radio_history_windows
+      - name: Verificar metadados públicos RTP (sem Spotify)
+        run: python antena3_live_to_spotify.py --probe
+
   update-playlist:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 2
 

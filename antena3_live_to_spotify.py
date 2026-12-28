@@ -9,11 +9,11 @@ automaticamente ignoradas (ex: "Manhãs da 3", "Logo Se Vê", "Portugália", etc
 
 Entradas sem artista sao ignoradas.
 
-Estrutura de cada <li> na pagina: ['HH:MM', 'HH:MM', 'Titulo', 'Artista']
-O horario aparece duplicado no HTML - filtramos todos os tokens HH:MM.
-O UL das musicas tem 100+ items directos com horas.
+O histórico usa .ja-tocou e campos .song-start, .song-title e .song-author.
+--probe valida apenas as fontes públicas, sem aceder ao Spotify.
 """
 
+import argparse
 import os
 import re
 import sys
@@ -41,9 +41,7 @@ ANTENA3_URL            = "https://antena3.rtp.pt/ja-tocou/"
 EPG_URL                = "https://www.rtp.pt/EPG/json/rtp-channels-page/list-grid/radio/3/{date}"
 PLAYLIST_LIMIT         = 300
 WINDOW_HOURS           = 1
-TIME_RE                = re.compile(r"^\d{1,2}:\d{2}$")
-TIME_RE_IN             = re.compile(r"\d{1,2}:\d{2}")
-DEBUG                  = os.environ.get("A3_DEBUG", "").lower() in ("1", "true", "yes")
+TIME_RE                = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d")
 
 
 def write_summary(lines: list[str]) -> None:
@@ -59,117 +57,141 @@ def normalize(text: str) -> str:
     return "".join(c for c in nfkd if not unicodedata.combining(c))
 
 
+class SourceError(RuntimeError):
+    """Metadados indisponíveis ou não reconhecidos. Nunca equivalem a zero músicas."""
+
+
+def source_response(label, url, *, timeout, user_agent):
+    try:
+        response = requests.get(url, timeout=timeout, headers={"User-Agent": user_agent})
+    except requests.RequestException as exc:
+        # Não registar URLs de redirect, corpo, headers, cookies ou exceções brutas.
+        raise SourceError(f"{label}: erro de transporte ({type(exc).__name__})") from None
+    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    known_types = {"text/html", "application/xhtml+xml", "application/json", "text/json", "text/plain"}
+    print(f"  [{label}] HTTP {response.status_code}; tipo={mime if mime in known_types else 'outro'}; "
+          f"bytes={len(response.content)}; redirects={len(response.history)}")
+    if response.status_code != 200:
+        raise SourceError(f"{label}: HTTP {response.status_code}")
+    return response
+
+
+def html_kind(soup):
+    """Classificar erros HTML conhecidos sem reproduzir conteúdo do servidor."""
+    title = normalize(soup.title.get_text(" ", strip=True)) if soup.title else ""
+    if "just a moment" in title or soup.select_one("#challenge-form"):
+        return "pagina de verificacao"
+    if any(hint in title for hint in ("access denied", "acesso negado", "forbidden")):
+        return "pagina de acesso negado"
+    return "HTML inesperado"
+
+
 def get_epg_program_names(lisbon_date: datetime.date) -> set[str]:
     date_str = lisbon_date.strftime("%d-%m-%Y")
-    url      = EPG_URL.format(date=date_str)
+    resp = source_response("EPG", EPG_URL.format(date=date_str), timeout=15, user_agent="Mozilla/5.0")
     try:
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-        resp.raise_for_status()
         data = resp.json()
-    except Exception as exc:
-        print(f"  [EPG] Aviso: nao foi possivel obter a grelha ({exc})")
-        return set()
+    except ValueError:
+        kind = (html_kind(BeautifulSoup(resp.content, "lxml"))
+                if resp.content.lstrip().startswith(b"<") else "JSON invalido")
+        raise SourceError(f"EPG: {kind}; sem grelha verificavel") from None
 
-    names   = set()
-    result  = data.get("result", {})
-    periods = list(result.values()) if isinstance(result, dict) else []
-    for period in periods:
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, dict):
+        raise SourceError("EPG: estrutura result invalida")
+    names = set()
+    for period in result.values():
         if not isinstance(period, list):
-            continue
+            raise SourceError("EPG: estrutura dos periodos invalida")
         for entry in period:
-            if name := entry.get("name", "").strip():
-                names.add(normalize(name))
-            for sub in entry.get("sub_program", []):
-                if sub_name := sub.get("name", "").strip():
-                    names.add(normalize(sub_name))
-
+            if not isinstance(entry, dict):
+                raise SourceError("EPG: estrutura de programa invalida")
+            subs = entry.get("sub_program", [])
+            if not isinstance(subs, list):
+                raise SourceError("EPG: estrutura de subprogramas invalida")
+            for item in (entry, *subs):
+                if not isinstance(item, dict):
+                    raise SourceError("EPG: estrutura de subprograma invalida")
+                name = item.get("name")
+                if isinstance(name, str) and name.strip():
+                    names.add(normalize(name))
+    if not names:
+        raise SourceError("EPG: grelha sem nomes de programas verificaveis")
     print(f"  [EPG] {len(names)} programas carregados para {date_str}")
     return names
 
 
-def get_song_ul(soup: BeautifulSoup):
-    for ul in soup.find_all("ul"):
-        lis = ul.find_all("li", recursive=False)
-        if len(lis) > 50:
-            sample = [li.get_text(strip=True) for li in lis[:5]]
-            if any(TIME_RE_IN.search(t) for t in sample):
-                return ul
-    return None
+def get_history_rows():
+    resp = source_response("Historico", ANTENA3_URL, timeout=20,
+                           user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+    # Prefer the station's explicit field names to row counts, styling or token positions.
+    soup = BeautifulSoup(resp.content, "lxml", from_encoding=resp.encoding)
+    lists = [ul for ul in soup.select(".ja-tocou ul") if ul.select_one(".song-start")]
+    rows = lists[0].find_all("li", recursive=False) if len(lists) == 1 else []
+    print(f"  [Historico] listas candidatas={len(lists)}; linhas={len(rows)}")
+    if not rows:
+        raise SourceError(f"Historico: lista de emissoes ausente ou nao reconhecida ({html_kind(soup)})")
+    parsed = []
+    for row in rows:
+        time_node = row.select_one(".song-start")
+        clock = time_node.get_text(" ", strip=True) if time_node else ""
+        title_node = row.select_one(".song-title")
+        artist_node = row.select_one(".song-author")
+        title = title_node.get_text(" ", strip=True) if title_node else ""
+        if not TIME_RE.fullmatch(clock) or not title:
+            raise SourceError("Historico: linha com hora ou titulo invalido")
+        artist = artist_node.get_text(" ", strip=True) if artist_node else ""
+        parsed.append((clock, title, artist))
+    if not any(row.select_one(".song-author") is not None for row in rows):
+        raise SourceError("Historico: campo de artista nao reconhecido")
+    return parsed
 
 
 def fetch_tracks() -> list[dict]:
-    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+    lisbon_now = datetime.datetime.now(ZoneInfo("Europe/Lisbon")).replace(tzinfo=None)
+    cutoff = lisbon_now - datetime.timedelta(hours=WINDOW_HOURS)
+    print(f"  Janela: {cutoff:%H:%M} - {lisbon_now:%H:%M} Lisboa")
 
-    lisbon_now    = datetime.datetime.now(ZoneInfo("Europe/Lisbon")).replace(tzinfo=None)
-    cutoff        = lisbon_now - datetime.timedelta(hours=WINDOW_HOURS)
-    print(f"  Janela: {cutoff.strftime('%H:%M')} - {lisbon_now.strftime('%H:%M')} Lisboa")
+    # Observar as duas fontes mesmo que uma falhe; nunca prosseguir para o Spotify
+    # com dados parciais (uma EPG inválida deixaria entrar programas como música).
+    errors = []
+    try:
+        rows = get_history_rows()
+    except SourceError as exc:
+        errors.append(str(exc))
+    programs_by_date = {}
+    for date in sorted({cutoff.date(), lisbon_now.date()}):
+        try:
+            programs_by_date[date] = get_epg_program_names(date)
+        except SourceError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise SourceError("; ".join(errors))
 
-    epg_programs = get_epg_program_names(lisbon_now.date())
-
-    resp = requests.get(ANTENA3_URL, headers=headers, timeout=20)
-    resp.raise_for_status()
-
-    soup      = BeautifulSoup(resp.text, "lxml")
-    song_list = get_song_ul(soup)
-
-    if not song_list:
-        print("  [ERROR] Lista de musicas nao encontrada na pagina")
-        return []
-
-    seen              = set()
-    tracks            = []
-    skipped_epg       = 0
-    skipped_no_artist = 0
-
-    for li in song_list.find_all("li", recursive=False):
-        parts = [t.strip() for t in li.stripped_strings]
-
-        time_tokens    = [p for p in parts if TIME_RE.match(p)]
-        content_tokens = [p for p in parts if not TIME_RE.match(p)]
-
-        if not time_tokens or not content_tokens:
+    tracks = []
+    seen = set()
+    skipped_epg = skipped_no_artist = in_window = 0
+    for clock, title, artist in rows:
+        h, m = map(int, clock.split(":"))
+        rec_dt = lisbon_now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if rec_dt > lisbon_now:
+            rec_dt -= datetime.timedelta(days=1)
+        if rec_dt < cutoff:
             continue
-
-        time_str = time_tokens[0]
-        title    = content_tokens[0]
-        artist   = content_tokens[1] if len(content_tokens) > 1 else ""
-
-        if DEBUG:
-            print(f"  [DBG] {time_str} | titulo={title!r} | artista={artist!r}")
-
+        in_window += 1
         if not artist:
             skipped_no_artist += 1
             continue
-
-        if epg_programs and (
-            normalize(title) in epg_programs or
-            normalize(artist) in epg_programs
-        ):
+        programs = programs_by_date[rec_dt.date()]
+        if normalize(title) in programs or normalize(artist) in programs:
             skipped_epg += 1
             continue
-
-        try:
-            rec_dt = datetime.datetime.strptime(
-                f"{lisbon_now.strftime('%Y-%m-%d')} {time_str}", "%Y-%m-%d %H:%M"
-            )
-            if rec_dt > lisbon_now:
-                rec_dt -= datetime.timedelta(days=1)
-        except ValueError:
-            continue
-
-        if rec_dt < cutoff:
-            continue
-
         key = (title.upper(), artist.upper())
         if key not in seen:
             seen.add(key)
             tracks.append({"artist": artist, "title": title})
-
-    if skipped_no_artist:
-        print(f"  {skipped_no_artist} entradas ignoradas (sem artista)")
-    if skipped_epg:
-        print(f"  {skipped_epg} entradas ignoradas (programas EPG)")
-    print(f"  {len(tracks)} tracks unicos na ultima {WINDOW_HOURS}h")
+    print(f"  [Historico] linhas validas={len(rows)}; na janela={in_window}; "
+          f"sem artista={skipped_no_artist}; programas={skipped_epg}; candidatos={len(tracks)}")
     return tracks
 
 
@@ -334,9 +356,20 @@ def main() -> None:
     write_summary(summary)
 
 
-if __name__ == "__main__":
+def cli(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe", action="store_true", help="Validar só os metadados da RTP, sem Spotify.")
+    args = parser.parse_args(argv)
     try:
-        main()
+        if args.probe:
+            tracks = fetch_tracks()
+            print(f"Diagnostico concluido: {len(tracks)} candidatos; Spotify nao contactado.")
+        else:
+            main()
+    except SourceError as exc:
+        print(f"Erro na fonte RTP: {exc}", file=sys.stderr)
+        write_summary(["## Antena 3: falha na fonte RTP", "", str(exc), "", "Spotify nao contactado."])
+        return 1
     except QuotaExceededError as exc:
         message = f"Spotify quota excedida; run adiada — {exc}"
         print(f"\n  {message}")
@@ -347,3 +380,7 @@ if __name__ == "__main__":
         print(f"\n  {message}")
         write_summary(["## Antena 3 Live -> Spotify", "", f"> ⚠️ {message}"])
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
